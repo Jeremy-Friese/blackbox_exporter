@@ -23,9 +23,11 @@ import (
 	"net/textproto"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/blackbox_exporter/config"
+	"github.com/prometheus/blackbox_exporter/ssrf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/common/expfmt"
@@ -99,6 +101,35 @@ func Handler(w http.ResponseWriter, r *http.Request, c *config.Config, logger *s
 	if err == nil {
 		target = decodedTarget
 	}
+	validator, err := ssrf.New(c.AllowedTargets)
+	if err != nil {
+		http.Error(w, "Internal configuration error", http.StatusInternalServerError)
+		logger.Error("Failed to build SSRF validator", "err", err)
+		return
+	}
+	if err := validator.CheckTarget(ctx, target, module.Prober); err != nil {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		logTarget := target
+		if u, pErr := url.Parse(target); pErr == nil {
+			if u.User == nil && strings.Contains(target, "@") && !strings.Contains(target, "://") {
+				if u2, pErr2 := url.Parse("//" + target); pErr2 == nil {
+					u = u2
+				}
+			}
+			if u.User != nil {
+				u.User = nil
+				logTarget = u.String()
+			}
+		}
+		logger.Warn("SSRF target blocked",
+			"caller_ip", r.RemoteAddr,
+			"target", logTarget,
+			"probe_type", module.Prober,
+			"blocked_reason", err.Error(),
+		)
+		return
+	}
+	ctx = ssrf.WithContext(ctx, validator)
 	prober, ok := Probers[module.Prober]
 	if !ok {
 		http.Error(w, fmt.Sprintf("Unknown prober %q", module.Prober), http.StatusBadRequest)

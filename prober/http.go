@@ -46,6 +46,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/prometheus/blackbox_exporter/config"
+	"github.com/prometheus/blackbox_exporter/ssrf"
 )
 
 func matchRegularExpressions(reader io.Reader, httpConfig config.HTTPProbe, logger *slog.Logger) bool {
@@ -484,6 +485,12 @@ func ProbeHTTP(ctx context.Context, target string, module config.Module, registr
 		if redirects > 10 || !httpConfig.HTTPClientConfig.FollowRedirects {
 			logger.Info("Not following redirect")
 			return errors.New("don't follow redirects")
+		}
+		if v := ssrf.FromContext(r.Context()); v != nil {
+			if err := v.CheckRedirectURL(r.Context(), r.URL); err != nil {
+				logger.Warn("SSRF redirect blocked", "url", r.URL.String(), "err", err)
+				return fmt.Errorf("redirect blocked by SSRF policy: %w", err)
+			}
 		}
 		return nil
 	}

@@ -20,12 +20,14 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"github.com/prometheus/client_golang/prometheus"
 	pconfig "github.com/prometheus/common/config"
 
 	"github.com/prometheus/blackbox_exporter/config"
+	"github.com/prometheus/blackbox_exporter/ssrf"
 )
 
 func dialUnix(ctx context.Context, target string, module config.Module, _ *prometheus.Registry, logger *slog.Logger) (net.Conn, error) {
@@ -67,6 +69,15 @@ func dialUnix(ctx context.Context, target string, module config.Module, _ *prome
 }
 
 func ProbeUnix(ctx context.Context, target string, module config.Module, registry *prometheus.Registry, logger *slog.Logger) bool {
+	// Normalize before any check — prevents path traversal via .. sequences.
+	target = filepath.Clean(target)
+	// Defense-in-depth: re-check path even if the handler already validated it.
+	if v := ssrf.FromContext(ctx); v != nil {
+		if err := v.CheckUnixPath(target); err != nil {
+			logger.Error("Unix socket path blocked", "target", target, "err", err)
+			return false
+		}
+	}
 	conn, err := dialUnix(ctx, target, module, registry, logger)
 	if err != nil {
 		logger.Error("Error dialing unix", "err", err)

@@ -92,7 +92,8 @@ var (
 )
 
 type Config struct {
-	Modules map[string]Module `yaml:"modules" json:"modules"`
+	Modules        map[string]Module `yaml:"modules" json:"modules"`
+	AllowedTargets []string          `yaml:"target_allowlist,omitempty"`
 }
 
 type SafeConfig struct {
