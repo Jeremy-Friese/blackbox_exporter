@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
@@ -59,6 +60,7 @@ var (
 	externalURL        = kingpin.Flag("web.external-url", "The URL under which Blackbox exporter is externally reachable (for example, if Blackbox exporter is served via a reverse proxy). Used for generating relative and absolute links back to Blackbox exporter itself. If the URL has a path portion, it will be used to prefix all HTTP endpoints served by Blackbox exporter. If omitted, relevant URL components will be derived automatically.").PlaceHolder("<url>").String()
 	routePrefix        = kingpin.Flag("web.route-prefix", "Prefix for the internal routes of web endpoints. Defaults to path of --web.external-url.").PlaceHolder("<path>").String()
 	toolkitFlags       = webflag.AddFlags(kingpin.CommandLine, ":9115")
+	debugAddr          = kingpin.Flag("web.debug.addr", "Address for pprof debug endpoints (loopback only, disabled by default). Example: 127.0.0.1:6060").Default("").String()
 
 	moduleUnknownCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "blackbox_module_unknown_total",
@@ -170,14 +172,78 @@ func run() int {
 				}
 				logger.Info("Reloaded config file")
 			}
-
 		}
 	}()
 
+	mux := newMux(*routePrefix, reloadCh, beURL, sc, logger, rh, *timeoutOffset, moduleUnknownCounter, scrapeLoggerConfig)
+
+	if *debugAddr != "" {
+		if err := validateDebugAddr(*debugAddr); err != nil {
+			logger.Error("Invalid --web.debug.addr", "addr", *debugAddr, "err", err)
+			return 1
+		}
+		logger.Warn("pprof debug listener enabled on loopback", "addr", *debugAddr)
+		go func() {
+			// http.DefaultServeMux carries the pprof handlers registered by the
+			// _ "net/http/pprof" blank import. Passing nil uses DefaultServeMux.
+			if err := http.ListenAndServe(*debugAddr, nil); err != nil {
+				logger.Error("Debug listener error", "err", err)
+			}
+		}()
+	}
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	srvc := make(chan struct{})
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
+			logger.Error("Error starting HTTP server", "err", err)
+			close(srvc)
+		}
+	}()
+
+	for {
+		select {
+		case <-term:
+			logger.Info("Received SIGTERM, exiting gracefully...")
+			return 0
+		case <-srvc:
+			return 1
+		}
+	}
+}
+
+// newMux builds and returns the HTTP mux for the main listener. All legitimate
+// routes are registered here; pprof is intentionally absent — it lives on
+// http.DefaultServeMux and is only reachable if --web.debug.addr is set.
+func newMux(
+	routePrefix string,
+	reloadCh chan chan error,
+	beURL *url.URL,
+	sc *config.SafeConfig,
+	logger *slog.Logger,
+	rh *prober.ResultHistory,
+	timeoutOffset float64,
+	moduleUnknownCounter prometheus.Counter,
+	scrapeLoggerConfig *promslog.Config,
+) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Explicitly 404 all /debug/pprof/* paths on the main mux. Without this,
+	// the "/" catch-all below (landing page) would return 200 for these paths
+	// when routePrefix is "/", which is technically safe but ambiguous.
+	mux.HandleFunc("/debug/pprof/", http.NotFound)
+
 	// Match Prometheus behavior and redirect over externalURL for root path only
-	// if routePrefix is different than "/"
-	if *routePrefix != "/" {
-		http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	// if routePrefix is different than "/".
+	if routePrefix != "/" {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/" {
 				http.NotFound(w, r)
 				return
@@ -186,7 +252,7 @@ func run() int {
 		})
 	}
 
-	http.HandleFunc(path.Join(*routePrefix, "/-/reload"),
+	mux.HandleFunc(path.Join(routePrefix, "/-/reload"),
 		func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != "POST" {
 				w.WriteHeader(http.StatusMethodNotAllowed)
@@ -200,18 +266,18 @@ func run() int {
 				http.Error(w, fmt.Sprintf("failed to reload config: %s", err), http.StatusInternalServerError)
 			}
 		})
-	http.Handle(path.Join(*routePrefix, "/metrics"), promhttp.Handler())
-	http.HandleFunc(path.Join(*routePrefix, "/-/healthy"), func(w http.ResponseWriter, _ *http.Request) {
+	mux.Handle(path.Join(routePrefix, "/metrics"), promhttp.Handler())
+	mux.HandleFunc(path.Join(routePrefix, "/-/healthy"), func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("Healthy"))
 	})
-	http.HandleFunc(path.Join(*routePrefix, "/probe"), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(path.Join(routePrefix, "/probe"), func(w http.ResponseWriter, r *http.Request) {
 		sc.Lock()
 		conf := sc.C
 		sc.Unlock()
-		prober.Handler(w, r, conf, logger, rh, *timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig)
+		prober.Handler(w, r, conf, logger, rh, timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig)
 	})
-	http.HandleFunc(*routePrefix, func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(routePrefix, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.Write([]byte(`<html>
     <head><title>Blackbox Exporter</title></head>
@@ -240,7 +306,7 @@ func run() int {
     </html>`))
 	})
 
-	http.HandleFunc(path.Join(*routePrefix, "/logs"), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(path.Join(routePrefix, "/logs"), func(w http.ResponseWriter, r *http.Request) {
 		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
 		if err != nil {
 			id = -1
@@ -278,7 +344,7 @@ func run() int {
 		w.Write([]byte(result.DebugOutput))
 	})
 
-	http.HandleFunc(path.Join(*routePrefix, "/config"), func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(path.Join(routePrefix, "/config"), func(w http.ResponseWriter, _ *http.Request) {
 		sc.RLock()
 		c, err := yaml.Marshal(sc.C)
 		sc.RUnlock()
@@ -291,28 +357,21 @@ func run() int {
 		w.Write(c)
 	})
 
-	srv := &http.Server{}
-	srvc := make(chan struct{})
-	term := make(chan os.Signal, 1)
-	signal.Notify(term, os.Interrupt, syscall.SIGTERM)
+	return mux
+}
 
-	go func() {
-		if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
-			logger.Error("Error starting HTTP server", "err", err)
-			close(srvc)
-		}
-	}()
-
-	for {
-		select {
-		case <-term:
-			logger.Info("Received SIGTERM, exiting gracefully...")
-			return 0
-		case <-srvc:
-			return 1
-		}
+// validateDebugAddr checks that addr is a valid host:port with a loopback host.
+// This prevents --web.debug.addr from re-exposing pprof on a routable interface.
+func validateDebugAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid address %q: %w", addr, err)
 	}
-
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("address %q must bind to a loopback address (127.0.0.1 or ::1)", addr)
+	}
+	return nil
 }
 
 func startsOrEndsWithQuote(s string) bool {
