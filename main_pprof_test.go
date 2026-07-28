@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/promslog"
@@ -73,6 +74,8 @@ func newTestMux(t *testing.T, routePrefix string) *http.ServeMux {
 		0.5,
 		counter,
 		&promslog.Config{},
+		"",
+		30*time.Second,
 	)
 }
 

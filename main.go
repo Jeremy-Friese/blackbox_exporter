@@ -14,6 +14,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"html"
@@ -42,6 +43,7 @@ import (
 	"github.com/prometheus/exporter-toolkit/web"
 	webflag "github.com/prometheus/exporter-toolkit/web/kingpinflag"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/time/rate"
 
 	"github.com/prometheus/blackbox_exporter/config"
 	"github.com/prometheus/blackbox_exporter/prober"
@@ -50,17 +52,19 @@ import (
 var (
 	sc = config.NewSafeConfig(prometheus.DefaultRegisterer)
 
-	configFile         = kingpin.Flag("config.file", "Blackbox exporter configuration file.").Default("blackbox.yml").String()
-	timeoutOffset      = kingpin.Flag("timeout-offset", "Offset to subtract from timeout in seconds.").Default("0.5").Float64()
-	configCheck        = kingpin.Flag("config.check", "If true validate the config file and then exit.").Default().Bool()
-	logLevelProber     = kingpin.Flag("log.prober", "Log level for probe request logs. One of: [debug, info, warn, error]. Please see the section `Controlling log level for probe logs` in the project README for more information.").Default("info").String()
-	enableAutoReload   = kingpin.Flag("config.enable-auto-reload", "When enabled, Blackbox exporter will automatically reload its configuration file at a specified interval. The interval is defined by the `--config.auto-reload-interval` flag, which defaults to `30s`").Default().Bool()
-	autoReloadInterval = kingpin.Flag("config.auto-reload-interval", "Specifies the interval in seconds for checking and automatically reloading configuration file upon detecting changes.").Default("30").Uint()
-	historyLimit       = kingpin.Flag("history.limit", "The maximum amount of items to keep in the history.").Default("100").Uint()
-	externalURL        = kingpin.Flag("web.external-url", "The URL under which Blackbox exporter is externally reachable (for example, if Blackbox exporter is served via a reverse proxy). Used for generating relative and absolute links back to Blackbox exporter itself. If the URL has a path portion, it will be used to prefix all HTTP endpoints served by Blackbox exporter. If omitted, relevant URL components will be derived automatically.").PlaceHolder("<url>").String()
-	routePrefix        = kingpin.Flag("web.route-prefix", "Prefix for the internal routes of web endpoints. Defaults to path of --web.external-url.").PlaceHolder("<path>").String()
-	toolkitFlags       = webflag.AddFlags(kingpin.CommandLine, ":9115")
-	debugAddr          = kingpin.Flag("web.debug.addr", "Address for pprof debug endpoints (loopback only, disabled by default). Example: 127.0.0.1:6060").Default("").String()
+	configFile              = kingpin.Flag("config.file", "Blackbox exporter configuration file.").Default("blackbox.yml").String()
+	timeoutOffset           = kingpin.Flag("timeout-offset", "Offset to subtract from timeout in seconds.").Default("0.5").Float64()
+	configCheck             = kingpin.Flag("config.check", "If true validate the config file and then exit.").Default().Bool()
+	logLevelProber          = kingpin.Flag("log.prober", "Log level for probe request logs. One of: [debug, info, warn, error]. Please see the section `Controlling log level for probe logs` in the project README for more information.").Default("info").String()
+	enableAutoReload        = kingpin.Flag("config.enable-auto-reload", "When enabled, Blackbox exporter will automatically reload its configuration file at a specified interval. The interval is defined by the `--config.auto-reload-interval` flag, which defaults to `30s`").Default().Bool()
+	autoReloadInterval      = kingpin.Flag("config.auto-reload-interval", "Specifies the interval in seconds for checking and automatically reloading configuration file upon detecting changes.").Default("30").Uint()
+	historyLimit            = kingpin.Flag("history.limit", "The maximum amount of items to keep in the history.").Default("100").Uint()
+	externalURL             = kingpin.Flag("web.external-url", "The URL under which Blackbox exporter is externally reachable (for example, if Blackbox exporter is served via a reverse proxy). Used for generating relative and absolute links back to Blackbox exporter itself. If the URL has a path portion, it will be used to prefix all HTTP endpoints served by Blackbox exporter. If omitted, relevant URL components will be derived automatically.").PlaceHolder("<url>").String()
+	routePrefix             = kingpin.Flag("web.route-prefix", "Prefix for the internal routes of web endpoints. Defaults to path of --web.external-url.").PlaceHolder("<path>").String()
+	toolkitFlags            = webflag.AddFlags(kingpin.CommandLine, ":9115")
+	debugAddr               = kingpin.Flag("web.debug.addr", "Address for pprof debug endpoints (loopback only, disabled by default). Example: 127.0.0.1:6060").Default("").String()
+	reloadBearerTokenFile   = kingpin.Flag("web.reload-bearer-token-file", "Path to a file containing the bearer token required in the Authorization header to access /-/reload. If empty, no token check is enforced. Use a file to avoid exposing the secret in the process argument list.").Default("").String()
+	reloadRateLimitInterval = kingpin.Flag("web.reload-rate-limit-interval", "Minimum interval between successive /-/reload requests. Requests arriving faster than this rate are rejected with HTTP 429.").Default("30s").Duration()
 
 	moduleUnknownCounter = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "blackbox_module_unknown_total",
@@ -175,7 +179,21 @@ func run() int {
 		}
 	}()
 
-	mux := newMux(*routePrefix, reloadCh, beURL, sc, logger, rh, *timeoutOffset, moduleUnknownCounter, scrapeLoggerConfig)
+	var reloadToken string
+	if *reloadBearerTokenFile != "" {
+		tokenBytes, err := os.ReadFile(*reloadBearerTokenFile)
+		if err != nil {
+			logger.Error("Failed to read --web.reload-bearer-token-file", "err", err)
+			return 1
+		}
+		reloadToken = strings.TrimRight(string(tokenBytes), "\r\n")
+		if reloadToken == "" {
+			logger.Error("--web.reload-bearer-token-file is set but the file is empty")
+			return 1
+		}
+	}
+
+	mux := newMux(*routePrefix, reloadCh, beURL, sc, logger, rh, *timeoutOffset, moduleUnknownCounter, scrapeLoggerConfig, reloadToken, *reloadRateLimitInterval)
 
 	if *debugAddr != "" {
 		if err := validateDebugAddr(*debugAddr); err != nil {
@@ -232,6 +250,8 @@ func newMux(
 	timeoutOffset float64,
 	moduleUnknownCounter prometheus.Counter,
 	scrapeLoggerConfig *promslog.Config,
+	reloadToken string,
+	reloadRateInterval time.Duration,
 ) *http.ServeMux {
 	mux := http.NewServeMux()
 
@@ -252,11 +272,26 @@ func newMux(
 		})
 	}
 
+	reloadLimiter := rate.NewLimiter(rate.Every(reloadRateInterval), 1)
 	mux.HandleFunc(path.Join(routePrefix, "/-/reload"),
 		func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != "POST" {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				fmt.Fprintf(w, "This endpoint requires a POST request.\n")
+				return
+			}
+
+			if reloadToken != "" {
+				authHeader := r.Header.Get("Authorization")
+				if !strings.HasPrefix(authHeader, "Bearer ") ||
+					subtle.ConstantTimeCompare([]byte(authHeader[len("Bearer "):]), []byte(reloadToken)) != 1 {
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
+			}
+
+			if !reloadLimiter.Allow() {
+				http.Error(w, "reload rate limit exceeded, try again later", http.StatusTooManyRequests)
 				return
 			}
 
